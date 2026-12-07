@@ -1,0 +1,521 @@
+name: Nova Video Player - ARM64 Preview APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Jenis build (release = R8/minify, lebih kecil tapi lebih lama; debug = lebih cepat)'
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+
+  # Build otomatis ketika source, ZIP, atau workflow ini diperbarui.
+  push:
+    paths:
+      - '**/*.zip'
+      - 'Video/**'
+      - 'MediaLib/**'
+      - 'FileCoreLibrary/**'
+      - 'native/**'
+      - 'AVP/core.mk'
+      - 'Makefile'
+      - '.github/workflows/build-nova-arm64.yml'
+
+concurrency:
+  group: nova-arm64-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  APK_FILE: Nova-Video-Player-arm64-v8a-preview.apk
+  BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+
+jobs:
+  build:
+    name: Build Preview (arm64-v8a only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout repository
+        id: checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      # Alat yang dibutuhkan langkah native (make + ndk-build) dan skrip build Nova.
+      - name: Install native build tools
+        id: install_tools
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'status=$?; echo "Instalasi paket build gagal (exit code $status). Periksa log langkah Install native build tools." >> "$RUNNER_TEMP/nova-build-diagnostics.txt"; exit "$status"' ERR
+          sudo apt-get update || sudo apt-get update
+          sudo apt-get install -y nasm meson ninja-build build-essential pkg-config python3 zip unzip curl wget git
+
+      # Proyek Nova = folder yang berisi Makefile + Video/gradlew + native/avos.
+      # Jika repository hanya menyimpan ZIP, source diekstrak otomatis.
+      - name: Find or extract Nova project
+        id: extract_project
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'status=$?; echo "Tahap pencarian/ekstraksi proyek gagal (exit code $status). Periksa log langkah Find or extract Nova project." >> "$RUNNER_TEMP/nova-build-diagnostics.txt"; exit "$status"' ERR
+
+          WORKSPACE="$GITHUB_WORKSPACE"
+          PROJECT_DIR=""
+          DIAG_FILE="$RUNNER_TEMP/nova-build-diagnostics.txt"
+
+          find_nova_project() {
+            local search_root="$1"
+            while IFS= read -r -d '' wrapper; do
+              local video_dir root_dir
+              video_dir="$(dirname "$wrapper")"
+              root_dir="$(dirname "$video_dir")"
+              if [[ -f "$video_dir/settings.gradle" && -f "$root_dir/Makefile" && -d "$root_dir/native/avos" ]]; then
+                PROJECT_DIR="$root_dir"
+                return 0
+              fi
+            done < <(find "$search_root" -type f -path '*/Video/gradlew' \
+              -not -path '*/.git/*' -not -path '*/.gradle/*' -print0)
+            return 1
+          }
+
+          # Pertama, cari source yang sudah diekstrak.
+          find_nova_project "$WORKSPACE" || true
+
+          # Jika belum ada, cari ZIP yang berisi proyek Nova.
+          if [[ -z "$PROJECT_DIR" ]]; then
+            mapfile -t ZIP_FILES < <(find "$WORKSPACE" -maxdepth 5 -type f -iname '*.zip' \
+              -not -path '*/.git/*' -not -path '*/_extracted/*' | sort)
+
+            for ZIP_FILE in "${ZIP_FILES[@]}"; do
+              echo "Memeriksa arsip: $ZIP_FILE"
+
+              if ! unzip -tq "$ZIP_FILE" >/dev/null 2>&1; then
+                echo "ZIP rusak, dilewati: $ZIP_FILE"
+                continue
+              fi
+
+              LIST="$(unzip -Z1 "$ZIP_FILE")"
+              if grep -E '(^|/)Video/gradlew$' <<<"$LIST" >/dev/null && \
+                 grep -E '(^|/)Makefile$' <<<"$LIST" >/dev/null && \
+                 grep -E '(^|/)native/avos/' <<<"$LIST" >/dev/null; then
+                echo "Mengekstrak project dari: $ZIP_FILE"
+                mkdir -p "$WORKSPACE/_extracted"
+                unzip -oq "$ZIP_FILE" -d "$WORKSPACE/_extracted"
+
+                if find_nova_project "$WORKSPACE/_extracted"; then
+                  break
+                fi
+              fi
+            done
+          fi
+
+          if [[ -z "$PROJECT_DIR" ]]; then
+            {
+              echo "Proyek Nova tidak ditemukan."
+              echo "Struktur yang dibutuhkan: Makefile, Video/gradlew, Video/settings.gradle, native/avos/."
+              echo "Pastikan ZIP tidak rusak dan struktur folder proyek tetap utuh."
+            } >> "$DIAG_FILE"
+            echo "::error::Proyek Nova tidak ditemukan di repository atau ZIP."
+            echo "File di repository:"
+            find "$WORKSPACE" -maxdepth 3 -type f | sort | head -200
+            exit 1
+          fi
+
+          echo "Project ditemukan: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 17
+        id: setup_java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      # core.mk memakai NDK/CMake terbaru di dalam Android SDK. Lisensi diterima agar
+      # AGP bisa mengunduh platform/build-tools yang kurang secara otomatis.
+      - name: Prepare Android SDK and NDK
+        id: prepare_sdk
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'status=$?; echo "Persiapan Android SDK/NDK gagal (exit code $status). Periksa log langkah Prepare Android SDK and NDK." >> "$RUNNER_TEMP/nova-build-diagnostics.txt"; exit "$status"' ERR
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "::error::sdkmanager tidak ditemukan di $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          echo "SDK_ROOT=$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+
+          # Platform yang dibutuhkan proyek; jika belum tersedia di sdkmanager, AGP mencoba sendiri.
+          COMPILE_SDK="$(grep -oE 'compileSdk *= *[0-9]+' "$PROJECT_DIR/Video/build.gradle" | grep -oE '[0-9]+' | head -n 1 || true)"
+          if [[ -n "$COMPILE_SDK" && ! -d "$SDK_ROOT/platforms/android-$COMPILE_SDK" ]]; then
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-$COMPILE_SDK" || \
+              echo "Peringatan: platforms;android-$COMPILE_SDK tidak bisa dipasang lewat sdkmanager; AGP akan mencoba mengunduh sendiri."
+          fi
+
+          # NDK harus berada di dalam SDK (core.mk mencari $ANDROID_HOME/ndk/*).
+          if [[ -z "$(ls -A "$SDK_ROOT/ndk" 2>/dev/null)" ]]; then
+            NDK_PKG="$("$SDKMANAGER" --sdk_root="$SDK_ROOT" --list 2>/dev/null | grep -oE 'ndk;[0-9.]+' | sort -V | tail -n 1)"
+            if [[ -z "$NDK_PKG" ]]; then
+              echo "::error::NDK tidak ditemukan dan tidak ada paket NDK di sdkmanager."
+              exit 1
+            fi
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "$NDK_PKG"
+          fi
+          NDK_DIR="$(ls -d "$SDK_ROOT"/ndk/* | sort -V | tail -n 1)"
+          echo "NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      # Source seharusnya sudah versi arm64-only. Langkah ini hanya memastikan,
+      # agar workflow tidak diam-diam menghasilkan APK multi-arsitektur.
+      - name: Verify ARM64-only configuration
+        id: configure_arm64
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'status=$?; echo "Verifikasi konfigurasi ARM64 gagal (exit code $status). Periksa log langkah Verify ARM64-only configuration." >> "$RUNNER_TEMP/nova-build-diagnostics.txt"; exit "$status"' ERR
+          python3 - <<'PY'
+          from pathlib import Path
+
+          gradle_file = Path("Video/build.gradle")
+          if not gradle_file.is_file():
+              raise SystemExit("File Video/build.gradle tidak ditemukan.")
+          source = gradle_file.read_text(encoding="utf-8")
+
+          if "include 'armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'" in source:
+              raise SystemExit(
+                  "Video/build.gradle masih multi-ABI (versi full-source). "
+                  "Gunakan source versi arm64-only agar APK hanya berisi arm64-v8a."
+              )
+          if "include 'arm64-v8a'" not in source:
+              raise SystemExit("Konfigurasi abi split arm64-v8a tidak ditemukan di Video/build.gradle.")
+          if "abiFilters 'arm64-v8a'" not in source:
+              raise SystemExit("abiFilters arm64-v8a untuk -Puniversal tidak ditemukan di Video/build.gradle.")
+          print("Konfigurasi arm64-v8a only terverifikasi.")
+          PY
+          chmod +x Video/gradlew
+
+      # Kunci preview disimpan di Actions cache agar tanda tangan konsisten.
+      - name: Restore preview signing key
+        id: signing_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.nova-preview-signing
+          key: nova-player-preview-signing-arm64-v1
+
+      - name: Create preview signing key (first run)
+        id: create_signing_key
+        if: steps.signing_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          trap 'status=$?; echo "Pembuatan signing key preview gagal (exit code $status). Periksa log langkah Create preview signing key." >> "$RUNNER_TEMP/nova-build-diagnostics.txt"; exit "$status"' ERR
+          mkdir -p "$HOME/.nova-preview-signing"
+          keytool -genkeypair -v \
+            -keystore "$HOME/.nova-preview-signing/nova-preview.jks" \
+            -storetype JKS \
+            -storepass nova-preview \
+            -keypass nova-preview \
+            -alias nova-preview \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Nova Video Player Preview Build"
+
+      - name: Build preview APK for arm64-v8a
+        id: build_apk
+        working-directory: ${{ env.PROJECT_DIR }}/Video
+        shell: bash
+        env:
+          # source sudah arm64-only; ini menjaga langkah make tetap hanya membangun arm64
+          NDK_CPU_ARM_NEON: '0'
+          NDK_CPU_X86: '0'
+          NDK_CPU_X86_64: '0'
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx4g
+        run: |
+          set -Eeuo pipefail
+          LOG_FILE="$RUNNER_TEMP/nova-gradle-build.log"
+          DIAG_FILE="$RUNNER_TEMP/nova-build-diagnostics.txt"
+          : > "$LOG_FILE"
+          trap 'status=$?; echo "Perintah build, validasi, atau signing gagal (exit code $status). Periksa log langkah Build preview APK for arm64-v8a." >> "$DIAG_FILE"; exit "$status"' ERR
+
+          fail() {
+            local message="$1"
+            echo "$message" >> "$DIAG_FILE"
+            echo "::error::$message"
+            exit 1
+          }
+
+          if [[ "$BUILD_TYPE" == "debug" ]]; then
+            TASK="assembleNoamazonDebug"
+          else
+            TASK="assembleNoamazonRelease"
+          fi
+
+          # -Puniversal = satu APK (tanpa abi split), dibatasi arm64-v8a oleh abiFilters.
+          # Gradle sendiri menjalankan 'make native_libnativehelper native_avos_full native_torrentd ...'.
+          echo "Menjalankan Gradle $TASK ..."
+          set +e
+          ./gradlew --no-daemon --console=plain --stacktrace -Puniversal "$TASK" 2>&1 | tee "$LOG_FILE"
+          GRADLE_EXIT=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "$GRADLE_EXIT" -ne 0 ]]; then
+            echo "Gradle gagal menjalankan $TASK (exit code $GRADLE_EXIT)." >> "$DIAG_FILE"
+            exit "$GRADLE_EXIT"
+          fi
+
+          mapfile -t APKS < <(find build/outputs/apk -type f -name '*.apk' | sort)
+          if [[ "${#APKS[@]}" -ne 1 ]]; then
+            fail "Jumlah APK tidak sesuai: diharapkan 1 APK ARM64, ditemukan ${#APKS[@]}. Periksa output build/outputs/apk."
+          fi
+
+          SOURCE_APK="${APKS[0]}"
+          echo "APK hasil Gradle: $SOURCE_APK"
+          ABIS="$(unzip -Z1 "$SOURCE_APK" | awk -F/ '$1 == "lib" && NF > 2 {print $2}' | sort -u | paste -sd, -)"
+          if [[ "$ABIS" != "arm64-v8a" ]]; then
+            fail "Validasi arsitektur gagal. ABI di APK: ${ABIS:-tidak ada}; yang diharapkan hanya arm64-v8a."
+          fi
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "$SDK_ROOT" || ! -d "$SDK_ROOT/build-tools" ]]; then
+            fail "Android SDK atau folder build-tools tidak ditemukan pada runner."
+          fi
+
+          APK_SIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner | sort -V | tail -n 1)"
+          if [[ -z "$APK_SIGNER" ]]; then
+            fail "Tool apksigner tidak ditemukan di Android SDK build-tools."
+          fi
+
+          "$APK_SIGNER" sign \
+            --ks "$HOME/.nova-preview-signing/nova-preview.jks" \
+            --ks-key-alias nova-preview \
+            --ks-pass pass:nova-preview \
+            --key-pass pass:nova-preview \
+            --out "$APK_FILE" \
+            "$SOURCE_APK"
+
+          "$APK_SIGNER" verify --verbose "$APK_FILE"
+          echo "APK_SIZE=$(du -h "$APK_FILE" | cut -f1)" >> "$GITHUB_ENV"
+          echo "APK_SHA256=$(sha256sum "$APK_FILE" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Upload ARM64 preview APK
+        id: upload_apk
+        uses: actions/upload-artifact@v7
+        with:
+          name: Nova-Video-Player-arm64-v8a-preview-${{ github.sha }}
+          path: ${{ env.PROJECT_DIR }}/Video/${{ env.APK_FILE }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      # Jika Gradle/make gagal, log lengkap ikut disimpan sebagai artifact.
+      - name: Upload Gradle diagnostic log
+        id: upload_diagnostics
+        if: always() && steps.build_apk.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Nova-Video-Player-build-diagnostics-${{ github.sha }}
+          path: ${{ runner.temp }}/nova-gradle-build.log
+          if-no-files-found: ignore
+          retention-days: 14
+          compression-level: 6
+
+      # Selalu dijalankan, termasuk ketika ekstraksi, konfigurasi, Gradle/make,
+      # signing, atau upload APK gagal.
+      - name: Build summary (success or failure)
+        id: build_summary
+        if: always()
+        shell: bash
+        env:
+          JOB_RESULT: ${{ job.status }}
+          CHECKOUT_RESULT: ${{ steps.checkout.outcome }}
+          TOOLS_RESULT: ${{ steps.install_tools.outcome }}
+          EXTRACT_RESULT: ${{ steps.extract_project.outcome }}
+          JAVA_RESULT: ${{ steps.setup_java.outcome }}
+          SDK_RESULT: ${{ steps.prepare_sdk.outcome }}
+          ARM64_RESULT: ${{ steps.configure_arm64.outcome }}
+          CACHE_RESULT: ${{ steps.signing_cache.outcome }}
+          KEY_RESULT: ${{ steps.create_signing_key.outcome }}
+          BUILD_RESULT: ${{ steps.build_apk.outcome }}
+          UPLOAD_RESULT: ${{ steps.upload_apk.outcome }}
+          APK_ARTIFACT_URL: ${{ steps.upload_apk.outputs.artifact-url }}
+        run: |
+          set -Eeuo pipefail
+          SUMMARY="$GITHUB_STEP_SUMMARY"
+          DIAG_FILE="$RUNNER_TEMP/nova-build-diagnostics.txt"
+          LOG_FILE="$RUNNER_TEMP/nova-gradle-build.log"
+
+          {
+            if [[ "$JOB_RESULT" == "success" ]]; then
+              echo "# ✅ Nova Video Player ARM64 Preview - Build Berhasil"
+            else
+              echo "# ❌ Nova Video Player ARM64 Preview - Build Gagal"
+            fi
+            echo
+            echo "## Ringkasan proses"
+            echo "| Tahap | Status |"
+            echo "|---|---|"
+            echo "| Checkout repository | $CHECKOUT_RESULT |"
+            echo "| Install alat build native | $TOOLS_RESULT |"
+            echo "| Cari / ekstrak ZIP | $EXTRACT_RESULT |"
+            echo "| Setup JDK 17 | $JAVA_RESULT |"
+            echo "| Siapkan Android SDK / NDK | $SDK_RESULT |"
+            echo "| Verifikasi ARM64 | $ARM64_RESULT |"
+            echo "| Restore signing key | $CACHE_RESULT |"
+            echo "| Buat signing key | $KEY_RESULT |"
+            echo "| Build Gradle + native (make) | $BUILD_RESULT |"
+            echo "| Upload APK | $UPLOAD_RESULT |"
+            echo
+            echo "**Repository:** \`${GITHUB_REPOSITORY}\`"
+            echo "**Commit:** \`${GITHUB_SHA::7}\`"
+            echo "**Jenis build:** \`${BUILD_TYPE}\`"
+            echo "**Run:** [Buka log lengkap](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            echo
+          } >> "$SUMMARY"
+
+          if [[ "$JOB_RESULT" == "success" ]]; then
+            {
+              echo "## Hasil APK"
+              echo "| Detail | Hasil |"
+              echo "|---|---|"
+              echo "| Arsitektur | arm64-v8a (ARM 64-bit) |"
+              echo "| Flavor / build type | noamazon / ${BUILD_TYPE} |"
+              echo "| Ukuran APK | ${APK_SIZE:-tidak tersedia} |"
+              echo "| SHA-256 | \`${APK_SHA256:-tidak tersedia}\` |"
+              echo
+              if [[ -n "${APK_ARTIFACT_URL:-}" ]]; then
+                echo "[**Download APK Preview**](${APK_ARTIFACT_URL})"
+              else
+                echo "APK berhasil dibuat, tetapi tautan artifact tidak tersedia. Periksa langkah upload APK."
+              fi
+              echo
+              echo "APK ditandatangani dengan key preview yang disimpan di Actions cache. Jika cache kedaluwarsa, key baru dibuat dan APK harus di-uninstall dulu sebelum memasang versi baru."
+            } >> "$SUMMARY"
+          else
+            {
+              echo "## Analisis penyebab kegagalan"
+              echo
+            } >> "$SUMMARY"
+
+            if [[ -s "$DIAG_FILE" ]]; then
+              {
+                echo "### Pesan diagnostik dari workflow"
+                sed 's/^/- /' "$DIAG_FILE"
+                echo
+              } >> "$SUMMARY"
+            fi
+
+            if [[ "$UPLOAD_RESULT" == "failure" ]]; then
+              {
+                echo "### Diagnostik upload artifact"
+                echo "APK sudah mencapai tahap upload, tetapi GitHub Actions gagal menyimpan artifact. Periksa log langkah Upload ARM64 preview APK, pastikan file APK tersedia pada path yang ditentukan, dan cek kebijakan/izin artifact repository."
+                echo
+              } >> "$SUMMARY"
+            fi
+
+            if [[ "$BUILD_RESULT" == "failure" && -s "$LOG_FILE" ]]; then
+              python3 - "$LOG_FILE" >> "$SUMMARY" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          lines = log.splitlines()
+
+          print("### Pesan error dari Gradle / make")
+          print()
+
+          # Kategori di bawah hanya petunjuk berdasarkan teks log, bukan
+          # klaim pasti jika log tidak menampilkan penyebab yang jelas.
+          patterns = [
+              ("Native build (make / NDK)", r"make(\[\d+\])?: \*\*\*|No rule to make target|ndk-build|undefined reference|ld(\.lld)?: error|clang(\+\+)?: error|ANDROID_NDK|Android NDK"),
+              ("Dependency / repository", r"Could not resolve|Could not find .*\.(aar|jar|pom)|Could not GET|Could not HEAD|401 Unauthorized|403 Forbidden"),
+              ("Kotlin / Java compilation", r"Compilation error|Compilation failed|Unresolved reference|e: file://|error: .*expected|cannot find symbol|error: package .* does not exist"),
+              ("Android SDK / Build Tools", r"SDK location not found|Failed to find target|Failed to install the following Android SDK packages|platforms;android-|License for package"),
+              ("Android resources (AAPT)", r"Android resource linking failed|AAPT: error|error: resource .* not found|aapt2.*error"),
+              ("R8 / ProGuard", r"R8: |Missing class|ProGuard|minifyNoamazonReleaseWithR8"),
+              ("Java / Gradle compatibility", r"Unsupported class file major version|requires Java|invalid source release|Unsupported Java"),
+              ("Memory / runner resources", r"OutOfMemoryError|Java heap space|GC overhead limit exceeded|No space left on device"),
+          ]
+          detected = [name for name, pattern in patterns if re.search(pattern, log, re.I)]
+          if detected:
+              print("**Indikasi otomatis:** " + ", ".join(detected))
+              print("_Kategori ini hasil pencocokan teks log; baca pesan error di bawah untuk memastikan._")
+              print()
+
+          # Bagian paling berguna biasanya berada setelah 'What went wrong'.
+          try:
+              start = next(i for i, line in enumerate(lines) if "What went wrong:" in line)
+              end = next((i for i in range(start + 1, len(lines)) if "* Try:" in lines[i]), min(start + 35, len(lines)))
+              section = lines[start:end]
+              print("```text")
+              print("\n".join(section[:45]))
+              print("```")
+              print()
+          except StopIteration:
+              print("Gradle tidak menampilkan bagian `What went wrong:` yang bisa dikenali.")
+              print()
+
+          make_errors = [line.strip() for line in lines if re.search(r"make(\[\d+\])?: \*\*\*", line)]
+          if make_errors:
+              print("**Error dari make:**")
+              for err in make_errors[:5]:
+                  print(f"- `{err[:500]}`")
+              print()
+
+          causes = [line.strip() for line in lines if re.search(r"^\s*Caused by:", line)]
+          if causes:
+              print("**Penyebab (`Caused by`) yang ditemukan:**")
+              for cause in causes[:8]:
+                  print(f"- `{cause[:500]}`")
+              print()
+
+          tasks = [line.strip() for line in lines if "Execution failed for task" in line]
+          if tasks:
+              print("**Task yang gagal:**")
+              for task in tasks[:5]:
+                  print(f"- `{task[:500]}`")
+              print()
+
+          print("<details>")
+          print("<summary>30 baris terakhir log Gradle</summary>")
+          print()
+          print("```text")
+          print("\n".join(lines[-30:]))
+          print("```")
+          print()
+          print("</details>")
+          print()
+          PY
+            elif [[ "$BUILD_RESULT" != "failure" ]]; then
+              echo "Build Gradle bukan tahap yang gagal. Periksa tabel status dan buka log langkah yang berstatus failure." >> "$SUMMARY"
+              echo >> "$SUMMARY"
+            else
+              echo "Log Gradle tidak ditemukan atau kosong. Kegagalan mungkin terjadi sebelum Gradle sempat menulis log." >> "$SUMMARY"
+              echo >> "$SUMMARY"
+            fi
+
+            {
+              echo "### Langkah berikutnya"
+              echo "1. Cari tahap pertama dengan status failure pada tabel di atas."
+              echo "2. Buka log tahap tersebut melalui tautan **Buka log lengkap**."
+              echo "3. Untuk kegagalan build, lihat bagian **What went wrong**, **Error dari make**, dan **Caused by** pada ringkasan ini; log lengkap ada di artifact diagnostics."
+              echo
+              echo "> Status skipped berarti tahap tidak dijalankan karena tahap sebelumnya gagal; itu bukan penyebab utama."
+            } >> "$SUMMARY"
+          fi
