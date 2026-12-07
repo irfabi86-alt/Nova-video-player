@@ -1,0 +1,49 @@
+name: Assemble Nova Source (temporary helper)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: assemble-nova-source
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    name: Join archive parts and commit single ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Reassemble and verify archive
+        run: |
+          set -euo pipefail
+          parts=$(ls nova-video-player.zip.part* | sort)
+          echo "Found $(echo "$parts" | wc -l) parts"
+          cat $parts > nova-video-player.zip
+          ls -l nova-video-player.zip
+          actual=$(sha256sum nova-video-player.zip | cut -d' ' -f1)
+          echo "sha256=$actual"
+          if [ "$actual" != "db4ac02cd75ee87cfd87acb3a659d58d94aefb9f64502be8b0e17cee860d616b" ]; then
+            echo "::error::Checksum mismatch; expected db4ac02cd75ee87cfd87acb3a659d58d94aefb9f64502be8b0e17cee860d616b"
+            exit 1
+          fi
+          unzip -tq nova-video-player.zip
+          unzip -Z1 nova-video-player.zip | grep -E '(^|/)Video/gradlew$'
+          unzip -Z1 nova-video-player.zip | grep -E '(^|/)native/avos/$' | head -1
+
+      - name: Commit single archive, drop parts
+        run: |
+          set -euo pipefail
+          git config user.name "nova-source-assembler"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q -f nova-video-player.zip.part*
+          git add -f nova-video-player.zip
+          git commit -q -m "Add Nova Video Player project source (arm64-only) for APK build"
+          git push origin HEAD:main
