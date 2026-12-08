@@ -1,0 +1,46 @@
+name: Assemble Nova Source (temporary helper)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  assemble:
+    name: Join parts and replace archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Reassemble and verify
+        run: |
+          set -euo pipefail
+          cat $(ls novav3.zip.part* | sort) > nova-video-player-6.6.zip
+          ls -l nova-video-player-6.6.zip
+          actual=$(sha256sum nova-video-player-6.6.zip | cut -d' ' -f1)
+          echo "sha256=$actual"
+          if [ "$actual" != "570bf651839c77de399001ec47e7ef151b1797c3be4ad2b41cedd5fc621ea411" ]; then
+            echo "::error::Checksum mismatch"
+            exit 1
+          fi
+          unzip -tq nova-video-player-6.6.zip
+          for f in info/ShowDetailsActivity.java info/ShowDetailsFragment.java utils/EpisodeTitleFetcher.java; do
+            n=$(unzip -p nova-video-player-6.6.zip nova-video-player-6.6/Video/src/main/java/com/archos/mediacenter/video/$f | grep -c '^package ')
+            echo "$f package_count=$n"
+            [ "$n" = "1" ] || { echo "::error::$f still has $n package declarations"; exit 1; }
+          done
+
+      - name: Commit and drop parts
+        run: |
+          set -euo pipefail
+          git config user.name "nova-source-assembler"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q -f novav3.zip.part*
+          git add -f nova-video-player-6.6.zip
+          git commit -q -m "Remove duplicated Java package declarations in 3 files (compileNoamazonReleaseJavaWithJavac)"
+          git push origin HEAD:main
