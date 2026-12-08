@@ -56,16 +56,6 @@ jobs:
           trap 'status=$?; echo "Instalasi paket build gagal (exit code $status). Periksa log langkah Install native build tools." >> "$RUNNER_TEMP/nova-build-diagnostics.txt"; exit "$status"' ERR
           sudo apt-get update || sudo apt-get update
           sudo apt-get install -y nasm meson ninja-build build-essential pkg-config python3 zip unzip curl wget git
-          # libdovi-android-builder membutuhkan cargo-c (Rust); tidak ada di image runner.
-          export PATH="$HOME/.cargo/bin:$PATH"
-          if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
-          fi
-          if ! cargo cinstall --version >/dev/null 2>&1; then
-            cargo install cargo-c --locked
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          cargo cinstall --version
 
       # Proyek Nova = folder yang berisi Makefile + Video/gradlew + native/avos.
       # Jika repository hanya menyimpan ZIP, source diekstrak otomatis.
