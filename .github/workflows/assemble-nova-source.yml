@@ -1,0 +1,48 @@
+name: Assemble Nova Source (temporary helper)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  assemble:
+    name: Join parts and replace archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Reassemble and verify
+        run: |
+          set -euo pipefail
+          cat $(ls nova5.zip.part* | sort) > nova-video-player-6.6.zip
+          ls -l nova-video-player-6.6.zip
+          actual=$(sha256sum nova-video-player-6.6.zip | cut -d' ' -f1)
+          echo "sha256=$actual"
+          if [ "$actual" != "b011a2dce6946bbf9ce056c2f2f1bfdcdc68e102d3b1d3ceb4bdd1c05e8407fb" ]; then
+            echo "::error::Checksum mismatch"
+            exit 1
+          fi
+          unzip -tq nova-video-player-6.6.zip
+          unzip -Z1 nova-video-player-6.6.zip | grep -E '(^|/)Video/gradlew$'
+          unzip -Z1 nova-video-player-6.6.zip | grep -E '(^|/)Makefile$'
+          # executable bits must survive inside the archive
+          mode=$(unzip -Z -l nova-video-player-6.6.zip | awk '$NF ~ /(^|\/)Video\/gradlew$/ {print $1; exit}')
+          echo "gradlew mode in zip: $mode"
+          case "$mode" in *x*) ;; *) echo "::error::gradlew lost its executable bit"; exit 1;; esac
+          unzip -p nova-video-player-6.6.zip nova-video-player-6.6/native/libdovi-android-builder/bootstrap_avp_libdovi.sh | grep -q "for ARCH in arm64;"
+
+      - name: Commit (replace old archive, drop parts)
+        run: |
+          set -euo pipefail
+          git config user.name "nova-source-assembler"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q -f nova5.zip.part*
+          git add -f nova-video-player-6.6.zip
+          git commit -q -m "Replace source archive with newly uploaded nova-video-player-6.6.zip (exec bits restored)"
+          git push origin HEAD:main
