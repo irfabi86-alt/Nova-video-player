@@ -1,0 +1,53 @@
+name: Assemble Nova Source (temporary helper)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: assemble-nova-source
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    name: Join parts, replace archive, drop parts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Reassemble and verify archive
+        run: |
+          set -euo pipefail
+          parts=$(ls nova66.zip.part* | sort)
+          echo "Found $(echo "$parts" | wc -l) parts"
+          cat $parts > nova-video-player-6.6.zip
+          ls -l nova-video-player-6.6.zip
+          actual=$(sha256sum nova-video-player-6.6.zip | cut -d' ' -f1)
+          echo "sha256=$actual"
+          if [ "$actual" != "9285747a8e890de94fcbf9d780cf8adb8e50a5caeb2140776c924dcf2acbbfb9" ]; then
+            echo "::error::Checksum mismatch; expected 9285747a8e890de94fcbf9d780cf8adb8e50a5caeb2140776c924dcf2acbbfb9"
+            exit 1
+          fi
+          unzip -tq nova-video-player-6.6.zip
+          unzip -Z1 nova-video-player-6.6.zip | grep -E '(^|/)Video/gradlew$'
+          unzip -Z1 nova-video-player-6.6.zip | grep -E '(^|/)native/avos/$' | head -1
+
+      - name: Commit new archive, remove old archive and parts
+        run: |
+          set -euo pipefail
+          git config user.name "nova-source-assembler"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q -f nova66.zip.part*
+          if git ls-files --error-unmatch nova-video-player.zip >/dev/null 2>&1; then
+            git rm -q -f nova-video-player.zip
+            echo "removed old nova-video-player.zip"
+          fi
+          git add -f nova-video-player-6.6.zip
+          git commit -q -m "Replace project archive with Nova Video Player 6.6 (arm64-only, exec bits restored)"
+          git push origin HEAD:main
